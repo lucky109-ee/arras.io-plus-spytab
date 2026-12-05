@@ -1,0 +1,141 @@
+// ==UserScript==
+// @name         arras.io+ loader (spytab rework)
+// @namespace    https://github.com/vvaahhee/arras.io-plus
+// @version      2.0.2-spytab.1
+// @description  Loads arras.io+ at arras.io/+
+// @author       vahe
+// @icon         https://raw.githubusercontent.com/vvaahhee/arras.io-plus/main/icon.png
+// @match        https://arras.io/+*
+// @run-at       document-start
+// @inject-into  page
+// @noframes
+// @grant        GM_xmlhttpRequest
+// @connect      raw.githubusercontent.com
+// @downloadURL  none
+// @updateURL    none
+// ==/UserScript==
+
+(() => {
+  'use strict';
+  const DIST = 'https://raw.githubusercontent.com/vvaahhee/arras.io-plus/main/dist/';
+
+  const LOCK = [
+    "default-src 'none'",
+    "script-src 'unsafe-inline' 'unsafe-eval' https://challenges.cloudflare.com",
+    "worker-src blob:",
+    "style-src 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src https://fonts.gstatic.com https://cdn.jsdelivr.net/npm/@fontsource/noto-emoji@5.3.2/ " +
+      'https://cdn.jsdelivr.net/npm/twemoji-colr-font@15.0.3/',
+    'img-src data: blob:',
+    'media-src blob:',
+    'connect-src https://arras.io:* wss://arras.io:* https://*.arras.io:* wss://*.arras.io:* https://*.uvwx.xyz:* ' +
+      'wss://*.uvwx.xyz:* https://raw.githubusercontent.com/vvaahhee/arras.io-plus/main/CHANGELOG.md blob: data:',
+    'frame-src https://challenges.cloudflare.com',
+    "base-uri 'none'",
+    "form-action 'none'",
+  ].join('; ');
+
+
+  const OVERLAY = "/* arras.io+ spytab overlay (client-side rework).\n * Hold Tab to list players the client already knows: leaderboard + on-screen\n * name/score bars. The server stopped broadcasting hidden-player data after the\n * old experiment window, so this rebuilds the spy view from local text draws.\n * Works with both renderers: Canvas2D (positions) and WebGL (draw-order runs).\n */\n(() => {\n  'use strict';\n  if (window.__spytab) return;\n  window.__spytab = true;\n\n  const players = new Map();\n  let runs = [];           // ordered text runs for the current frame\n  let holding = false;\n  const now = () => performance.now();\n\n  const scoreRe = /^\\s*([\\d,]+(?:\\.\\d+)?)\\s*([kmb]?)\\s*$/i;\n  function parseScore(t) {\n    const m = scoreRe.exec(t || '');\n    if (!m) return null;\n    return parseFloat(m[1].replace(/,/g, '')) * ({ k: 1e3, m: 1e6, b: 1e9 }[m[2].toLowerCase()] || 1);\n  }\n  function put(name, scoreText, src) {\n    if (!name || name.length > 32 || parseScore(name) != null) return;\n    const sc = parseScore(scoreText);\n    const rec = players.get(name) || { name, score: 0, scoreText: '', src, seen: 0 };\n    if (sc != null) { rec.score = sc; rec.scoreText = scoreText.trim(); }\n    rec.src = src; rec.seen = now();\n    players.set(name, rec);\n  }\n  function push(text, x, y, size) {\n    if (typeof text === 'string' && text.trim()) runs.push({ text: text.trim(), x, y, size });\n  }\n  window.__spytabText = (s) => push(s, null, null, 0);   // WebGL glyph-run hook\n\n  // Canvas2D text hook (positions available)\n  const C2D = window.CanvasRenderingContext2D;\n  if (C2D) for (const fn of ['fillText', 'strokeText']) {\n    const orig = C2D.prototype[fn];\n    C2D.prototype[fn] = function (text, x, y, ...rest) {\n      try {\n        if (typeof text === 'string' && /Ubuntu/i.test(this.font || '')) {\n          const tr = this.getTransform ? this.getTransform() : null;\n          const sx = tr ? tr.a * x + tr.c * y + tr.e : x;\n          const sy = tr ? tr.b * x + tr.d * y + tr.f : y;\n          const size = parseFloat((this.font.match(/(\\d+(?:\\.\\d+)?)px/) || [])[1] || 16) * (tr ? Math.abs(tr.a) : 1);\n          push(text, sx, sy, size);\n        }\n      } catch (e) {}\n      return orig.call(this, text, x, y, ...rest);\n    };\n  }\n\n  function harvest() {\n    const rs = runs; runs = [];\n    if (!rs.length) return;\n    const W = innerWidth, H = innerHeight;\n    // 1) position pairing (Canvas2D): score drawn just below its name, same center\n    for (let i = 0; i < rs.length; i++) {\n      const a = rs[i];\n      if (a.x == null || parseScore(a.text) != null) continue;\n      for (let j = 0; j < rs.length; j++) {\n        const b = rs[j];\n        if (b.x == null || i === j || parseScore(b.text) == null) continue;\n        if (Math.abs(a.x - b.x) < 6 && b.y > a.y && b.y - a.y < (a.size || 16) * 2.4) {\n          put(a.text, b.text, 'visible');\n        }\n      }\n    }\n    // 2) draw-order adjacency (WebGL + fallback): name run followed by score run\n    for (let i = 0; i + 1 < rs.length; i++) {\n      const a = rs[i], b = rs[i + 1];\n      if (parseScore(a.text) == null && parseScore(b.text) != null) put(a.text, b.text, 'visible');\n    }\n    // 3) leaderboard block (top-right): name then score on same row\n    const lb = rs.filter(d => d.x != null && d.x > W * 0.7 && d.y < H * 0.45);\n    for (const d of lb) {\n      if (parseScore(d.text) == null) continue;\n      const nm = lb.find(o => o !== d && parseScore(o.text) == null && Math.abs(o.y - d.y) < 5 && o.x < d.x);\n      if (nm) put(nm.text, d.text, 'leaderboard');\n    }\n    const t = now();\n    for (const [k, v] of players) if (t - v.seen > 20000) players.delete(k);\n  }\n\n  // frame boundary: harvest previous frame's runs at each rAF tick\n  const raf = window.requestAnimationFrame.bind(window);\n  window.requestAnimationFrame = (cb) => raf((ts) => { harvest(); cb(ts); });\n  setInterval(harvest, 500);\n\n  // ---- panel ----\n  const panel = document.createElement('div');\n  panel.style.cssText = 'position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:2147483647;' +\n    'min-width:340px;max-width:480px;max-height:72vh;overflow:auto;background:rgba(18,18,18,.93);' +\n    'color:#eee;font:bold 13px Ubuntu,sans-serif;border:2px solid #555;border-radius:6px;padding:8px 12px;' +\n    'display:none;pointer-events:none;';\n  const title = document.createElement('div');\n  title.textContent = 'Spytab (client-side)';\n  title.style.cssText = 'font-size:14px;margin-bottom:6px;color:#9fd;';\n  const list = document.createElement('div');\n  const note = document.createElement('div');\n  note.style.cssText = 'margin-top:6px;font-weight:normal;font-size:11px;color:#999;';\n  note.textContent = 'Lists players this client currently receives (leaderboard + on-screen). Off-screen / hidden builds are not broadcast by the server.';\n  panel.append(title, list, note);\n  (document.body || document.documentElement).appendChild(panel);\n\n  function render() {\n    const rows = [...players.values()].sort((a, b) => b.score - a.score);\n    list.textContent = '';\n    if (!rows.length) {\n      const d = document.createElement('div');\n      d.textContent = 'No players seen yet.'; d.style.color = '#888';\n      list.appendChild(d);\n    }\n    for (const r of rows.slice(0, 80)) {\n      const row = document.createElement('div');\n      row.style.cssText = 'display:flex;justify-content:space-between;gap:14px;padding:1px 0;';\n      const n = document.createElement('span'); n.textContent = r.name;\n      const s = document.createElement('span'); s.textContent = r.scoreText || String(Math.round(r.score));\n      s.style.color = '#fc6';\n      row.append(n, s); list.appendChild(row);\n    }\n  }\n  function setHold(on) {\n    holding = on;\n    panel.style.display = on ? 'block' : 'none';\n    if (on) render();\n  }\n  addEventListener('keydown', e => { if (e.key === 'Tab') { e.preventDefault(); e.stopPropagation(); if (!holding) setHold(true); } }, true);\n  addEventListener('keyup', e => { if (e.key === 'Tab') { e.preventDefault(); e.stopPropagation(); setHold(false); } }, true);\n  addEventListener('blur', () => setHold(false));\n  setInterval(() => { if (holding) render(); }, 300);\n})();";
+  const inject = (page) => {
+    // feed WebGL glyph-run strings to the overlay (the atlas hides positions)
+    const m = page.match(/new Float32Array\(\w+\(\)\.buffer,/);
+    if (m) {
+      const fi = m.index;
+      const head = page.lastIndexOf('=>{', fi);
+      const sig = page.lastIndexOf(':', head);
+      const params = page.slice(sig + 1, head).match(/\(([^)]*)\)/);
+      if (params) {
+        const p0 = params[1].split(',')[0].trim();
+        const body = page.slice(head + 3, fi);
+        const dec = body.match(new RegExp('(\\w+)\\(' + p0 + '\\)'));
+        if (dec) {
+          const hook = 'window.__spytabText&&window.__spytabText(' + dec[1] + '(' + p0 + '));';
+          page = page.slice(0, head + 3) + hook + page.slice(head + 3);
+        }
+      }
+    }
+    const tag = '<script>' + OVERLAY + '</' + 'script>';
+    if (page.includes('</head>')) page = page.replace('</head>', tag + '</head>');
+    else page = tag + page;
+    return page;
+  };
+
+  const write = (html) => {
+    document.open();
+    document.write(`<!DOCTYPE html><meta http-equiv="Content-Security-Policy" content="${LOCK}">` + html);
+    document.close();
+  };
+  write('<!DOCTYPE html><html style="background:#484848"><head><meta charset="utf-8"></head>' +
+    '<body style="margin:0;padding-top:45vh;text-align:center;color:#d8d8d8;font:bold 16px Ubuntu,sans-serif"></body></html>');
+
+  const db = (mode, act) => new Promise((resolve, reject) => {
+    const open = indexedDB.open('client', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('files');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const tx = open.result.transaction('files', mode), req = act(tx.objectStore('files'));
+      tx.oncomplete = () => { open.result.close(); resolve(req.result); };
+      tx.onerror = tx.onabort = () => { open.result.close(); reject(tx.error); };
+    };
+  });
+  const load = () => db('readonly', (s) => s.get('release')).catch(() => null);
+  const save = (release) => db('readwrite', (s) => s.put(release, 'release'));
+
+  const get = (url, responseType) => new Promise((resolve, reject) => GM_xmlhttpRequest({
+    url, responseType, nocache: true,
+    onload: (r) => r.status === 200 ? resolve(r.response) : reject(r.status),
+    onerror: reject, ontimeout: reject,
+  }));
+  const latest = () => get(`${DIST}release.json?${Date.now()}`, 'json').then((r) => r.version);
+  const unzip = async (file) => new Uint8Array(await new Response(
+    new Response(await get(DIST + file, 'arraybuffer')).body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+
+  const download = async (version) => {
+    const [page, wasm] = await Promise.all([unzip(`page-${version}.html.gz`), unzip(`app-${version}.wasm.gz`)]);
+    let binary = '';
+    for (let i = 0; i < wasm.length; i += 32768) binary += String.fromCharCode(...wasm.subarray(i, i + 32768));
+    return { version, page: new TextDecoder().decode(page), wasm: btoa(binary) };
+  };
+
+  const newer = (a, b) => {
+    const x = a.split('.'), y = b.split('.');
+    for (let i = 0; i < Math.max(x.length, y.length); i++) {
+      if ((x[i] | 0) !== (y[i] | 0)) return (x[i] | 0) > (y[i] | 0);
+    }
+    return false;
+  };
+
+  const update = async (running) => {
+    try {
+      const saved = await load();
+      if (!saved || !newer(saved.version, running)) {
+        const version = await latest();
+        if (!newer(version, running)) return setTimeout(update, 60000, running);
+        await save(await download(version));
+      }
+      document.documentElement.setAttribute('data-update-ready', '');
+      dispatchEvent(new Event('update-ready'));
+    } catch {
+      setTimeout(update, 60000, running);
+    }
+  };
+
+  const start = (release) => {
+    write(inject(release.page).replace('/*WASM*/null', () => JSON.stringify(release.wasm)));
+    update(release.version);
+  };
+
+  const first = async () => {
+    document.body.textContent = 'Downloading arras.io+...';
+    try {
+      const release = await download(await latest());
+      await save(release).catch(() => {});
+      start(release);
+    } catch {
+      setTimeout(first, 5000);
+    }
+  };
+
+  load().then((release) => release ? start(release) : first());
+})();
