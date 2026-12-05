@@ -12,6 +12,7 @@
   const players = new Map();
   let runs = [];
   let lastRuns = [];
+  let hudScore = null, hudLevel = null;
   let holding = false;   // Tab held (desktop)
   let pinned = false;    // tap toggle (mobile + desktop)
   const now = () => performance.now();
@@ -60,6 +61,11 @@
   function harvest() {
     const rs = runs; runs = [];
     lastRuns = rs.slice(-200);
+    for (let i = 0; i + 1 < rs.length; i++) {
+      const t = rs[i].text, nx = rs[i + 1].text;
+      if (/^score$/i.test(t)) { const v = parseScore(nx); if (v != null) hudScore = v; }
+      if (/^level$/i.test(t)) { const v = parseInt(nx, 10); if (!isNaN(v)) hudLevel = v; }
+    }
     if (!rs.length) return;
     const W = innerWidth, H = innerHeight;
     // 0) single run carrying "name <sep> score"
@@ -159,5 +165,35 @@
     get players() { return [...players.values()]; },
     get pinned() { return pinned; },
   };
+
+  // ---- live gameplay broadcaster (push to local relay for OBS overlay) ----
+  (function broadcast() {
+    const URL_INGEST = 'ws://127.0.0.1:8790/?role=ingest';
+    let ws = null, lastScore = null, lastLbKey = '', events = [];
+    function snapshot() {
+      const score = hudScore, level = hudLevel;
+      const all = [...players.values()].sort((a, b) => b.score - a.score);
+      const lb = all.filter(p => p.src === 'leaderboard').map(p => ({ name: p.name, scoreText: p.scoreText }));
+      const pl = all.slice(0, 30).map(p => ({ name: p.name, scoreText: p.scoreText, src: p.src }));
+      if (score != null && lastScore != null && score > lastScore) {
+        events.push({ t: Date.now(), type: 'score', text: 'Score ' + lastScore + ' → ' + score });
+      }
+      if (score != null) lastScore = score;
+      const key = lb.map(x => x.name).join(',');
+      if (key && key !== lastLbKey) { events.push({ t: Date.now(), type: 'lb', text: 'Leaderboard changed' }); lastLbKey = key; }
+      events = events.slice(-40);
+      return { score, level, leaderboard: lb, players: pl, events };
+    }
+    function send() { if (ws && ws.readyState === 1) { try { ws.send(JSON.stringify(snapshot())); } catch (e) {} } }
+    function connect() {
+      try { ws = new WebSocket(URL_INGEST); } catch (e) { setTimeout(connect, 3000); return; }
+      ws.onopen = send;
+      ws.onclose = () => setTimeout(connect, 3000);
+      ws.onerror = () => { try { ws.close(); } catch (e) {} };
+    }
+    setInterval(send, 1000);
+    connect();
+  })();
+
   update();
 })();
